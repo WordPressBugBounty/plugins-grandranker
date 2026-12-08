@@ -3,14 +3,14 @@
  * Plugin Name: Grandranker
  * Plugin URI:  https://grandranker.com
  * Description: Automatically publish and update SEO-optimized articles from Grandranker — the AI content platform that helps you rank higher on Google and AI search engines.
- * Version:     1.8.1
+ * Version:     1.8.5
  * Author:      Grandranker
  * License:     MIT
  */
 
 defined('ABSPATH') || exit;
 
-const GRANDRANKER_VERSION       = '1.8.1';
+const GRANDRANKER_VERSION       = '1.8.5';
 const GRANDRANKER_API_BASE      = 'https://app.grandranker.com';
 // Body images on these hosts are copied into the Media Library (task 934).
 const GRANDRANKER_IMAGE_HOSTS   = ['cdn.grandranker.com'];
@@ -65,6 +65,26 @@ add_action('init', function () {
 
 function grandranker_is_connected(): bool {
     return !empty(get_option(GRANDRANKER_OPT_SECRET));
+}
+
+/**
+ * A site disconnected in Grandranker keeps its old secret here, so the settings
+ * page asks. Only a clear "not connected" counts: with no answer, the page shows
+ * what this site knows.
+ */
+function grandranker_disconnected_in_app(): bool {
+    $response = wp_remote_get(GRANDRANKER_API_BASE . '/api/v1/plugin/status', [
+        'timeout' => 5,
+        'headers' => [
+            'Authorization' => 'Bearer ' . get_option(GRANDRANKER_OPT_TOKEN, ''),
+            'Accept'        => 'application/json',
+        ],
+    ]);
+
+    if (is_wp_error($response) || (int) wp_remote_retrieve_response_code($response) !== 200) return false;
+
+    $body = json_decode((string) wp_remote_retrieve_body($response), true);
+    return ($body['data']['connected'] ?? null) === false;
 }
 
 function grandranker_connect($api_token) {
@@ -222,6 +242,12 @@ add_action('rest_api_init', function () {
         'permission_callback' => 'grandranker_verify_signature',
     ]);
 
+    register_rest_route('grandranker/v1', '/articles/(?P<id>\d+)/image-alt', [
+        'methods'             => 'POST',
+        'callback'            => 'grandranker_fill_image_alts',
+        'permission_callback' => 'grandranker_verify_signature',
+    ]);
+
     register_rest_route('grandranker/v1', '/media/dedupe', [
         'methods'             => 'POST',
         'callback'            => 'grandranker_dedupe_media',
@@ -334,7 +360,28 @@ function grandranker_resolve_page_url(string $url): int {
         return $front;
     }
 
+    // KY-1218: the WooCommerce shop page is a product archive, so
+    // url_to_postid() returns 0 for it and its fixes were never drafted.
+    $shop = grandranker_shop_page_id();
+    if ($shop && trim((string) wp_parse_url(get_permalink($shop), PHP_URL_PATH), '/') === $path) {
+        return $shop;
+    }
+
     return (int) url_to_postid($url);
+}
+
+/** The WooCommerce shop page id, or 0 without WooCommerce or a shop page. */
+function grandranker_shop_page_id(): int {
+    $id = function_exists('wc_get_page_id') ? (int) wc_get_page_id('shop') : 0;
+
+    return max($id, 0);
+}
+
+/** The post whose head tags the current request prints: a single post or page, or the shop page on the shop archive. */
+function grandranker_head_post_id(): int {
+    if (is_singular()) return (int) get_the_ID();
+
+    return function_exists('is_shop') && is_shop() ? grandranker_shop_page_id() : 0;
 }
 
 function grandranker_is_fixable_post(int $post_id): bool {
@@ -455,6 +502,7 @@ function grandranker_seo_read(WP_REST_Request $request) {
             ],
             'images_missing_alt' => grandranker_images_missing_alt($id),
             'schema_types' => grandranker_schema_types($id),
+            'head_sources' => grandranker_head_sources($id),
         ];
     }
 
@@ -462,6 +510,31 @@ function grandranker_seo_read(WP_REST_Request $request) {
         'pages' => $pages,
         'llms_txt' => (string) get_option(GRANDRANKER_OPT_LLMS_TXT, ''),
     ], 200);
+}
+
+/**
+ * KY-1218: who prints the description and <title> on this page, so support can
+ * explain a second description tag or a title our fix did not change.
+ * "theme" = neither an SEO plugin nor we print it; a second description tag
+ * next to ours then comes from the theme or another plugin.
+ */
+function grandranker_head_sources(int $id): array {
+    $seo = grandranker_active_seo_plugin();
+    $own = fn (string $field) => (string) get_post_meta($id, grandranker_own_seo_key($field), true) !== '';
+
+    // A classic theme without title-tag support prints its own <title>; WordPress,
+    // SEO plugins and our title filter never reach it. A block theme gets its
+    // <title> from WordPress (wp_get_document_title) with or without that support.
+    if (!current_theme_supports('title-tag') && !(function_exists('wp_is_block_theme') && wp_is_block_theme())) {
+        $title = 'theme';
+    } else {
+        $title = $seo ?? ($own('meta_title') ? 'grandranker' : 'wordpress');
+    }
+
+    return [
+        'meta_description' => $seo ?? ($own('meta_description') ? 'grandranker' : 'theme'),
+        'meta_title' => $title,
+    ];
 }
 
 function grandranker_seo_apply(WP_REST_Request $request) {
@@ -802,6 +875,7 @@ function grandranker_receive_article(WP_REST_Request $request) {
     return new WP_REST_Response([
         'post_id'        => $post_id,
         'url'            => get_permalink($post_id),
+        'post_status'    => get_post_status($post_id),
         'updated'        => (bool) $existing_id,
         'featured_image' => $media['featured_image'],
         'content_images' => $media['content_images'],
@@ -926,9 +1000,10 @@ function grandranker_build_meta_input($article) {
 // 1.8.0: any singular page, not only posts. Only pages that hold our key print
 // anything, and site fixes store it only after the customer approved it.
 add_action('wp_head', function () {
-    if (!is_singular()) return;
+    $post_id = grandranker_head_post_id();
+    if (!$post_id) return;
 
-    $schema = get_post_meta(get_the_ID(), '_grandranker_schema', true);
+    $schema = get_post_meta($post_id, '_grandranker_schema', true);
     if (empty($schema)) return;
 
     // Schema saved by plugin versions < 1.5.3 may have had its backslashes
@@ -949,9 +1024,9 @@ add_action('wp_head', function () {
 // tags, so a description fixed in GrandRanker never reached the page and the
 // Site Audit flagged it again after every republish.
 add_action('wp_head', function () {
-    if (!is_singular() || grandranker_active_seo_plugin() !== null) return;
+    $post_id = grandranker_head_post_id();
+    if (!$post_id || grandranker_active_seo_plugin() !== null) return;
 
-    $post_id = get_the_ID();
     $title = get_post_meta($post_id, '_grandranker_meta_title', true) ?: get_the_title($post_id);
     $description = get_post_meta($post_id, '_grandranker_meta_description', true);
 
@@ -985,10 +1060,12 @@ add_action('wp_head', function () {
 // Ticket 2678: without an SEO plugin WordPress builds <title> from the post
 // title, so an SEO title fixed in GrandRanker (Apply Fix) never reached the page.
 // 1.8.0: any singular page, so a site fix on a page or product reaches <title> too.
+// KY-1218: the WooCommerce shop archive uses the shop page's fixes.
 function grandranker_document_title($title) {
-    if (!is_singular() || grandranker_active_seo_plugin() !== null) return $title;
+    $post_id = grandranker_head_post_id();
+    if (!$post_id || grandranker_active_seo_plugin() !== null) return $title;
 
-    $meta_title = get_post_meta(get_the_ID(), '_grandranker_meta_title', true);
+    $meta_title = get_post_meta($post_id, '_grandranker_meta_title', true);
 
     // WordPress prints this value inside <title> without escaping it.
     return $meta_title !== '' ? esc_html(wp_strip_all_tags($meta_title)) : $title;
@@ -1090,7 +1167,7 @@ function grandranker_attach_media($post_id, $article) {
     grandranker_start_download_budget();
 
     return [
-        'featured_image' => empty($article['image_url']) ? null : grandranker_attach_featured_image($post_id, $article['image_url']),
+        'featured_image' => empty($article['image_url']) ? null : grandranker_attach_featured_image($post_id, $article['image_url'], (string) ($article['image_alt'] ?? '')),
         'content_images' => grandranker_mirror_content_images($post_id),
     ];
 }
@@ -1171,13 +1248,14 @@ function grandranker_take_download() {
 
 /**
  * Set $image_url as the post's featured image, downloading it only when the
- * site has no copy yet. Returns what happened, so a failure reaches
- * Grandranker instead of leaving a post without its image unnoticed (882).
+ * site has no copy yet, and give it $alt when it has none (KY-1233). Returns
+ * what happened, so a failure reaches Grandranker instead of leaving a post
+ * without its image unnoticed (882).
  */
-function grandranker_attach_featured_image($post_id, $image_url) {
+function grandranker_attach_featured_image($post_id, $image_url, $alt = '') {
     $current = (int) get_post_thumbnail_id($post_id);
     if ($current && grandranker_thumbnail_is_image($current, $image_url)) {
-        return ['status' => 'unchanged', 'attachment_id' => $current, 'error' => null];
+        return ['status' => 'unchanged', 'attachment_id' => $current, 'error' => null, 'alt' => grandranker_fill_attachment_alt($current, $alt)];
     }
 
     $attachment_id = grandranker_sideload_once($image_url, $post_id, $reused);
@@ -1189,7 +1267,28 @@ function grandranker_attach_featured_image($post_id, $image_url) {
         return ['status' => 'failed', 'attachment_id' => $attachment_id, 'error' => 'set_post_thumbnail returned false'];
     }
 
-    return ['status' => $reused ? 'reused' : 'attached', 'attachment_id' => $attachment_id, 'error' => null];
+    return ['status' => $reused ? 'reused' : 'attached', 'attachment_id' => $attachment_id, 'error' => null, 'alt' => grandranker_fill_attachment_alt($attachment_id, $alt)];
+}
+
+/**
+ * Write $alt as the attachment's alt text unless it already has one, so an
+ * alt the site owner typed or a site fix set is never overwritten.
+ *
+ * @return string 'set', 'kept' (it had one), 'missing' (none either way) or
+ *                'failed' (the write did not land)
+ */
+function grandranker_fill_attachment_alt($attachment_id, $alt) {
+    if (trim((string) get_post_meta($attachment_id, '_wp_attachment_image_alt', true)) !== '') {
+        return 'kept';
+    }
+
+    $alt = sanitize_text_field(html_entity_decode((string) $alt, ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    if ($alt === '') {
+        return 'missing';
+    }
+
+    // false: the write did not land, so the image still has no alt.
+    return update_post_meta($attachment_id, '_wp_attachment_image_alt', wp_slash($alt)) ? 'set' : 'failed';
 }
 
 /**
@@ -1222,10 +1321,14 @@ function grandranker_thumbnail_is_image($attachment_id, $image_url) {
  * so edits made in WordPress survive. An image that cannot be copied keeps its
  * CDN URL: never a broken src. So does one past this request's download
  * allowance (counted as deferred); the next push or mirror-images call copies it.
+ * Each copy gets its <img> alt where it has none; alt_failed, sent only when
+ * not 0, counts the copies whose alt write did not land (KY-1233).
  */
 function grandranker_mirror_content_images($post_id) {
     $counts = ['mirrored' => 0, 'reused' => 0, 'failed' => 0, 'deferred' => 0];
+    $alt_failed = 0;
     $content = (string) get_post_field('post_content', $post_id);
+    $alts = grandranker_img_alts_in($content);
 
     $replacements = [];
     foreach (grandranker_cdn_images_in($content) as $src) {
@@ -1243,6 +1346,10 @@ function grandranker_mirror_content_images($post_id) {
 
         $counts[$reused ? 'reused' : 'mirrored']++;
         $replacements[$src] = $local;
+
+        if (isset($alts[$src]) && grandranker_fill_attachment_alt($attachment_id, $alts[$src]) === 'failed') {
+            $alt_failed++;
+        }
     }
 
     if ($replacements && !grandranker_replace_post_content($post_id, strtr($content, $replacements))) {
@@ -1250,7 +1357,83 @@ function grandranker_mirror_content_images($post_id) {
         $counts['mirrored'] = $counts['reused'] = 0;
     }
 
+    if ($alt_failed) {
+        $counts['alt_failed'] = $alt_failed;
+    }
+
     return $counts;
+}
+
+/**
+ * Give an existing post's featured image image_alt, and each body image copy
+ * the alt of its <img>, where the attachment has none (KY-1233). For posts
+ * published before 1.8.4; downloads nothing and never overwrites an alt.
+ */
+function grandranker_fill_image_alts(WP_REST_Request $request) {
+    $post_id = (int) $request['id'];
+    $params = (array) $request->get_json_params();
+
+    $refusal = grandranker_ownership_refusal($post_id, $params['grandranker_id'] ?? null);
+    if ($refusal) return $refusal;
+
+    $thumbnail = (int) get_post_thumbnail_id($post_id);
+    $featured = $thumbnail ? grandranker_fill_attachment_alt($thumbnail, (string) ($params['image_alt'] ?? '')) : 'none';
+
+    $body = ['set' => 0, 'kept' => 0, 'missing' => 0, 'failed' => 0];
+    foreach (grandranker_img_alts_in(get_post_field('post_content', $post_id)) as $src => $alt) {
+        $attachment_id = grandranker_attachment_for_src($src);
+        if ($attachment_id) {
+            $body[grandranker_fill_attachment_alt($attachment_id, $alt)]++;
+        }
+    }
+
+    return new WP_REST_Response(['post_id' => $post_id, 'featured_image' => $featured, 'content_images' => $body], 200);
+}
+
+/**
+ * The Media Library copy this plugin made of a body image: found by its CDN
+ * URL, or by its local URL once the post was rewritten to the copy. 0 for an
+ * image the plugin did not copy, so the owner's own images are left alone.
+ */
+function grandranker_attachment_for_src($src) {
+    $ids = get_posts([
+        'post_type'   => 'attachment',
+        'post_status' => 'inherit',
+        'meta_key'    => '_grandranker_source_url',
+        'meta_value'  => $src,
+        'numberposts' => 1,
+        'fields'      => 'ids',
+    ]);
+    if ($ids) return (int) $ids[0];
+
+    $id = (int) attachment_url_to_postid($src);
+
+    return $id && get_post_meta($id, '_grandranker_source_url', true) !== '' ? $id : 0;
+}
+
+/**
+ * The alt of each body <img> as plain text (HTML entities decoded), keyed by
+ * its src (the first non-empty alt when one src appears more than once), so a
+ * copied image keeps its description in the Media Library too.
+ *
+ * @return array<string, string>
+ */
+function grandranker_img_alts_in($content) {
+    $alts = [];
+    if (!preg_match_all('/<img\b[^>]*>/i', (string) $content, $tags)) return $alts;
+
+    foreach ($tags[0] as $tag) {
+        if (!preg_match('/\ssrc=(["\'])(.*?)\1/i', $tag, $src) || !preg_match('/\salt=(["\'])(.*?)\1/i', $tag, $alt)) {
+            continue;
+        }
+
+        $text = html_entity_decode($alt[2], ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        if (trim($text) !== '' && !isset($alts[$src[2]])) {
+            $alts[$src[2]] = $text;
+        }
+    }
+
+    return $alts;
 }
 
 /**
@@ -1856,7 +2039,7 @@ add_action('admin_post_grandranker_save_settings', function () {
 });
 
 function grandranker_render_settings_page() {
-    $connected      = grandranker_is_connected();
+    $connected      = grandranker_is_connected() && !grandranker_disconnected_in_app();
     $connection_key = (string) get_option(GRANDRANKER_OPT_TOKEN, '');
     $error          = isset($_GET['grandranker_error'])
         ? sanitize_text_field(rawurldecode(wp_unslash($_GET['grandranker_error'])))
@@ -2038,6 +2221,9 @@ function grandranker_render_settings_page() {
             <?php submit_button('Save Settings'); ?>
         </form>
 
+        <?php endif; ?>
+
+        <?php if (grandranker_is_connected()): // Also when disconnected in Grandranker: the saved key can still be removed here. ?>
         <hr />
         <h2>Disconnect</h2>
         <p>Remove all Grandranker data from this site and stop polling for articles.</p>
@@ -2255,6 +2441,9 @@ function grandranker_process_publish_delivery($delivery) {
     return [
         'post_id'              => $post_id,
         'url'                  => get_permalink($post_id),
+        // Draft or Pending Review is not public, so its link answers 404 by
+        // design: Grandranker must not report it as a broken publish (KY-1168).
+        'post_status'          => get_post_status($post_id),
         'updated'              => (bool) $existing_id,
         'error'                => null,
         'featured_image'       => $media['featured_image'],

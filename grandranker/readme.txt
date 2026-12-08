@@ -4,7 +4,7 @@ Tags: seo, ai, content, publishing, articles
 Requires at least: 5.6
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.8.1
+Stable tag: 1.8.5
 License: MIT
 License URI: https://opensource.org/licenses/MIT
 
@@ -66,6 +66,18 @@ The article is sent to your WordPress site via a signed REST API call. The plugi
 Yes. Grandranker can send a delete request to move the WordPress post to the trash.
 
 == Changelog ==
+
+= 1.8.5 =
+* Fix: a site disconnected in Grandranker no longer shows "Connected" here, and the Connect button is back so you can connect it again.
+
+= 1.8.4 =
+* Image alt text: the featured image and the article images Grandranker copies into your Media Library now get their alt text there too, so your theme, your SEO plugin and the image audit see it. An alt text you already set is never replaced. Posts published earlier get theirs on their next update, or all at once on request.
+
+= 1.8.3 =
+* Fix: the SEO title and Google description you approve for your WooCommerce Shop page now show on the Shop page.
+
+= 1.8.2 =
+* With "Post status" set to Draft or Pending Review, Grandranker now knows the post is waiting for your approval and no longer reports it as a page that does not open.
 
 = 1.8.1 =
 * Site fixes are safer: a value you typed yourself is never claimed or undone by us, image alt text is added cleanly in every image, and "show in Google" undo only works in the SEO plugin where it was changed.
