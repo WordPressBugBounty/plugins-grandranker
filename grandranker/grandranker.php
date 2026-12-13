@@ -3,14 +3,14 @@
  * Plugin Name: Grandranker
  * Plugin URI:  https://grandranker.com
  * Description: Automatically publish and update SEO-optimized articles from Grandranker — the AI content platform that helps you rank higher on Google and AI search engines.
- * Version:     1.8.5
+ * Version:     1.8.6
  * Author:      Grandranker
  * License:     MIT
  */
 
 defined('ABSPATH') || exit;
 
-const GRANDRANKER_VERSION       = '1.8.5';
+const GRANDRANKER_VERSION       = '1.8.6';
 const GRANDRANKER_API_BASE      = 'https://app.grandranker.com';
 // Body images on these hosts are copied into the Media Library (task 934).
 const GRANDRANKER_IMAGE_HOSTS   = ['cdn.grandranker.com'];
@@ -396,6 +396,7 @@ function grandranker_seo_key(string $field) {
         'yoast'    => ['meta_title' => '_yoast_wpseo_title', 'meta_description' => '_yoast_wpseo_metadesc'],
         'rankmath' => ['meta_title' => 'rank_math_title', 'meta_description' => 'rank_math_description'],
         'aioseo'   => ['meta_title' => '_aioseo_title', 'meta_description' => '_aioseo_description'],
+        'seopress' => ['meta_title' => '_seopress_titles_title', 'meta_description' => '_seopress_titles_desc'],
     ];
     $seo = grandranker_active_seo_plugin();
 
@@ -404,6 +405,103 @@ function grandranker_seo_key(string $field) {
 
 function grandranker_own_seo_key(string $field): string {
     return $field === 'meta_title' ? '_grandranker_meta_title' : '_grandranker_meta_description';
+}
+
+/**
+ * KY-1258: SEOPress prints the <title> and the description only while its
+ * "Titles & Metas" module is on. With the module off nothing of SEOPress's
+ * reaches the head, so we keep printing ours there.
+ */
+function grandranker_seopress_prints_head(): bool {
+    if (!is_plugin_active('wp-seopress/seopress.php')) return false;
+
+    $toggle = get_option('seopress_toggle');
+
+    return is_array($toggle) && (string) ($toggle['toggle-titles'] ?? '') === '1';
+}
+
+/**
+ * KY-1258: SEOPress prints Open Graph tags only with its "Social Networks"
+ * module on and, inside it, "Enable Open Graph Data" ticked (SEOPress 10.4:
+ * inc/functions/options.php, SocialOption::getSocialFacebookOGEnable()).
+ */
+function grandranker_seopress_prints_og(): bool {
+    $toggle = get_option('seopress_toggle');
+    $social = get_option('seopress_social_option_name');
+
+    return is_array($toggle) && (string) ($toggle['toggle-social'] ?? '') === '1'
+        && is_array($social) && (string) ($social['seopress_social_facebook_og'] ?? '') === '1';
+}
+
+/**
+ * The SEO plugin that prints the page head. KY-1258: until the one-time copy
+ * into SEOPress has finished, an SEOPress site keeps 1.8.5's head (ours is
+ * printed too), so no page shows SEOPress's template instead of our
+ * description while the copy is half-way.
+ */
+function grandranker_head_seo_plugin() {
+    $seo = grandranker_active_seo_plugin();
+
+    return $seo === 'seopress' && !get_option('grandranker_seopress_adopted') ? null : $seo;
+}
+
+// KY-1258: up to 1.8.5 the plugin did not know SEOPress, so on an SEOPress site
+// our description went only to our own key and our wp_head tag printed it, as
+// the first of two. From 1.8.6 SEOPress alone prints the head, from its own
+// keys: copy ours across once, so the page keeps the description it showed
+// (now once) and undo still finds the value it wrote. A value already set in
+// SEOPress is the customer's and stays. SEOPress's <title> always won over
+// ours, so only a title the customer approved as a site fix is copied; article
+// SEO titles reach SEOPress on the article's next update, as with the other
+// SEO plugins.
+// Never on a visitor's page request: it runs on our one-minute WP-Cron event
+// and on wp-admin page loads, in batches under a short lock. A cursor saved
+// after every post lets a batch that dies half-way continue on the next run.
+// It is marked done, and every page purged from the page caches once, only
+// when no post is left; the head switches to SEOPress at that moment.
+const GRANDRANKER_SEOPRESS_ADOPT_BATCH = 100;
+add_action('grandranker_poll_deliveries', 'grandranker_adopt_seopress_values', 5);
+add_action('admin_init', function () {
+    if (!wp_doing_ajax()) grandranker_adopt_seopress_values();
+});
+function grandranker_adopt_seopress_values(): void {
+    if (get_option('grandranker_seopress_adopted') || grandranker_active_seo_plugin() !== 'seopress') return;
+    if (get_transient('grandranker_seopress_adopt_lock')) return;
+    set_transient('grandranker_seopress_adopt_lock', 1, 60);
+
+    global $wpdb;
+    $cursor = (int) get_option('grandranker_seopress_adopt_cursor', 0);
+    $ids = array_map('intval', $wpdb->get_col($wpdb->prepare(
+        // Real posts only, as get_posts(post_status any) chose them: never a
+        // revision (update_post_meta() on a revision writes to its parent),
+        // trash, auto-draft or meta left behind by a deleted post.
+        "SELECT DISTINCT pm.post_id FROM {$wpdb->postmeta} pm INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id WHERE pm.meta_key IN ('_grandranker_meta_description', '_grandranker_meta_title') AND p.post_type <> 'revision' AND p.post_status NOT IN ('trash', 'auto-draft') AND pm.post_id > %d ORDER BY pm.post_id LIMIT %d",
+        $cursor,
+        GRANDRANKER_SEOPRESS_ADOPT_BATCH
+    )));
+    update_meta_cache('post', $ids);
+
+    foreach ($ids as $id) {
+        foreach (['meta_description', 'meta_title'] as $field) {
+            $value = (string) get_post_meta($id, grandranker_own_seo_key($field), true);
+            $key = grandranker_seo_key($field);
+            $copy = $value !== '' && (string) get_post_meta($id, $key, true) === ''
+                && ($field === 'meta_description' || (string) get_post_meta($id, '_grandranker_sf_applied_meta_title', true) !== '');
+            if ($copy) update_post_meta($id, $key, wp_slash($value));
+        }
+        update_option('grandranker_seopress_adopt_cursor', $id, false);
+    }
+
+    if (count($ids) < GRANDRANKER_SEOPRESS_ADOPT_BATCH) {
+        // Autoloaded: every request on an SEOPress site reads it.
+        update_option('grandranker_seopress_adopted', '1', true);
+        delete_option('grandranker_seopress_adopt_cursor');
+        // Our tag leaves every page that held it: one purge of the whole
+        // LiteSpeed / WP Rocket cache, or cached pages keep both tags.
+        grandranker_refresh_page_caches(0);
+    }
+
+    delete_transient('grandranker_seopress_adopt_lock');
 }
 
 /** The value a field holds now, as the app compares it ("" = nothing set). */
@@ -587,7 +685,7 @@ function grandranker_seo_apply_one(array $change): array {
     }
 
     if ($field === 'robots_noindex' && !grandranker_noindex_change_allowed($id, $new)) {
-        return $reply(grandranker_active_seo_plugin() === null || grandranker_active_seo_plugin() === 'aioseo' ? 'unsupported_field' : 'unsupported_value');
+        return $reply(in_array(grandranker_active_seo_plugin(), [null, 'aioseo', 'seopress'], true) ? 'unsupported_field' : 'unsupported_value');
     }
 
     if ($field === 'json_ld' && $new !== '') {
@@ -923,6 +1021,7 @@ function grandranker_detect_seo_plugin() {
     if (is_plugin_active('wordpress-seo/wp-seo.php')) return 'yoast';
     if (is_plugin_active('seo-by-rank-math/rank-math.php')) return 'rankmath';
     if (is_plugin_active('all-in-one-seo-pack/all_in_one_seo_pack.php')) return 'aioseo';
+    if (grandranker_seopress_prints_head()) return 'seopress';
 
     return 'yoast';
 }
@@ -936,7 +1035,7 @@ function grandranker_build_meta_input($article) {
 
     $meta_title = $article['meta_title'] ?? '';
     // Kept on our own key too: with no SEO plugin active nothing reads the
-    // Yoast/Rank Math/AIOSEO keys, so the <title> filter below uses this one.
+    // Yoast/Rank Math/AIOSEO/SEOPress keys, so the <title> filter below uses this one.
     if ($meta_title) {
         $meta['_grandranker_meta_title'] = $meta_title;
     }
@@ -947,6 +1046,9 @@ function grandranker_build_meta_input($article) {
                 break;
             case 'aioseo':
                 $meta['_aioseo_title'] = $meta_title;
+                break;
+            case 'seopress':
+                $meta['_seopress_titles_title'] = $meta_title;
                 break;
             default:
                 $meta['_yoast_wpseo_title'] = $meta_title;
@@ -967,6 +1069,9 @@ function grandranker_build_meta_input($article) {
             case 'aioseo':
                 $meta['_aioseo_description'] = $description;
                 break;
+            case 'seopress':
+                $meta['_seopress_titles_desc'] = $description;
+                break;
             default:
                 $meta['_yoast_wpseo_metadesc'] = $description;
                 break;
@@ -984,6 +1089,9 @@ function grandranker_build_meta_input($article) {
                 break;
             case 'yoast':
                 $meta['_yoast_wpseo_focuskw'] = $focus_keyword;
+                break;
+            case 'seopress':
+                $meta['_seopress_analysis_target_kw'] = $focus_keyword;
                 break;
         }
     }
@@ -1025,7 +1133,11 @@ add_action('wp_head', function () {
 // Site Audit flagged it again after every republish.
 add_action('wp_head', function () {
     $post_id = grandranker_head_post_id();
-    if (!$post_id || grandranker_active_seo_plugin() !== null) return;
+    $seo = grandranker_head_seo_plugin();
+    // KY-1258: SEOPress prints the description, but Open Graph tags only with
+    // its social module on; without them our Open Graph tags stay.
+    $og_only = $seo === 'seopress' && !grandranker_seopress_prints_og();
+    if (!$post_id || ($seo !== null && !$og_only)) return;
 
     $title = get_post_meta($post_id, '_grandranker_meta_title', true) ?: get_the_title($post_id);
     $description = get_post_meta($post_id, '_grandranker_meta_description', true);
@@ -1033,13 +1145,13 @@ add_action('wp_head', function () {
     // Pages, products and CPTs (site fixes, 1.8.0): only the description we
     // wrote, never Open Graph tags the site did not ask for.
     if (!is_singular('post')) {
-        if ($description !== '') {
+        if ($description !== '' && !$og_only) {
             echo '<meta name="description" content="' . esc_attr($description) . '" />' . "\n";
         }
         return;
     }
 
-    if ($description !== '') {
+    if ($description !== '' && !$og_only) {
         echo '<meta name="description" content="' . esc_attr($description) . '" />' . "\n";
     }
 
@@ -1063,7 +1175,7 @@ add_action('wp_head', function () {
 // KY-1218: the WooCommerce shop archive uses the shop page's fixes.
 function grandranker_document_title($title) {
     $post_id = grandranker_head_post_id();
-    if (!$post_id || grandranker_active_seo_plugin() !== null) return $title;
+    if (!$post_id || grandranker_head_seo_plugin() !== null) return $title;
 
     $meta_title = get_post_meta($post_id, '_grandranker_meta_title', true);
 
@@ -1087,6 +1199,7 @@ function grandranker_active_seo_plugin() {
     if (is_plugin_active('wordpress-seo/wp-seo.php')) return 'yoast';
     if (is_plugin_active('seo-by-rank-math/rank-math.php')) return 'rankmath';
     if (is_plugin_active('all-in-one-seo-pack/all_in_one_seo_pack.php')) return 'aioseo';
+    if (grandranker_seopress_prints_head()) return 'seopress';
 
     return null;
 }
