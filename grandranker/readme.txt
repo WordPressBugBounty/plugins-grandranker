@@ -4,7 +4,7 @@ Tags: seo, ai, content, publishing, articles
 Requires at least: 5.6
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.8.6
+Stable tag: 1.9.4
 License: MIT
 License URI: https://opensource.org/licenses/MIT
 
@@ -66,6 +66,22 @@ The article is sent to your WordPress site via a signed REST API call. The plugi
 Yes. Grandranker can send a delete request to move the WordPress post to the trash.
 
 == Changelog ==
+
+= 1.9.4 =
+* Send individual articles as drafts or schedule them in the WordPress time zone.
+
+= 1.9.3 =
+* Refresh Polylang links after confirming or removing an article match. The signed update only changes translation relationships for known posts and leaves the content untouched.
+
+= 1.9.2 =
+* Save article titles and descriptions in the active SEO plugin and preserve edits made in its editor. Keep descriptions available during SEOPress setup and supply Open Graph tags when its social module is off.
+
+= 1.9.1 =
+* Updates keep the visibility you chose in WordPress, including private, draft, pending and scheduled posts.
+* Report scheduled dates, public links and removals to GrandRanker. WP-Cron retries temporary connection failures.
+
+= 1.9.0 =
+* Articles in other languages: with Polylang or WPML, Grandranker files each article in its language and links it to the same article in your other languages. Without a multilingual plugin, the language links are printed in the page head.
 
 = 1.8.6 =
 * Fix: with SEOPress active, the plugin no longer prints a second meta description. SEOPress now prints the page's description and SEO title, and Grandranker writes them where SEOPress reads them. Descriptions set with an earlier version move to SEOPress once, so your pages keep them; that one-time move never replaces a description you set in SEOPress yourself. Articles Grandranker publishes or updates carry Grandranker's SEO title and description in SEOPress, as with Yoast, Rank Math and All in One SEO. Open Graph tags from Grandranker stay unless SEOPress prints its own.

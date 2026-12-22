@@ -3,14 +3,14 @@
  * Plugin Name: Grandranker
  * Plugin URI:  https://grandranker.com
  * Description: Automatically publish and update SEO-optimized articles from Grandranker — the AI content platform that helps you rank higher on Google and AI search engines.
- * Version:     1.8.6
+ * Version:     1.9.4
  * Author:      Grandranker
  * License:     MIT
  */
 
 defined('ABSPATH') || exit;
 
-const GRANDRANKER_VERSION       = '1.8.6';
+const GRANDRANKER_VERSION       = '1.9.4';
 const GRANDRANKER_API_BASE      = 'https://app.grandranker.com';
 // Body images on these hosts are copied into the Media Library (task 934).
 const GRANDRANKER_IMAGE_HOSTS   = ['cdn.grandranker.com'];
@@ -224,6 +224,12 @@ add_action('rest_api_init', function () {
         'permission_callback' => 'grandranker_verify_signature',
     ]);
 
+    register_rest_route('grandranker/v1', '/article-intents', [
+        'methods'             => 'POST',
+        'callback'            => 'grandranker_receive_intent',
+        'permission_callback' => 'grandranker_verify_signature',
+    ]);
+
     register_rest_route('grandranker/v1', '/articles/(?P<id>\d+)', [
         'methods'             => 'DELETE',
         'callback'            => 'grandranker_unpublish_article',
@@ -254,6 +260,12 @@ add_action('rest_api_init', function () {
         'permission_callback' => 'grandranker_verify_signature',
     ]);
 
+    register_rest_route('grandranker/v1', '/language-alternates', [
+        'methods'             => 'POST',
+        'callback'            => 'grandranker_sync_language_alternates',
+        'permission_callback' => 'grandranker_verify_timed_signature',
+    ]);
+
     register_rest_route('grandranker/v1', '/ping', [
         'methods'             => 'POST',
         'callback'            => 'grandranker_ping',
@@ -274,7 +286,193 @@ add_action('rest_api_init', function () {
 });
 
 function grandranker_ping() {
-    return ['ok' => true, 'version' => GRANDRANKER_VERSION];
+    // 1.9.0: Grandranker publishes extra-language articles only into Polylang or WPML.
+    return [
+        'ok'           => true,
+        'version'      => GRANDRANKER_VERSION,
+        'multilingual' => grandranker_multilingual_plugin(),
+        'languages'    => grandranker_site_languages(),
+        'capabilities' => ['language_alternates_changed' => grandranker_can_sync_alternates()],
+    ];
+}
+
+// ---------------------------------------------------------------------------
+// Multilanguage (1.9.0) — an article in another language than the site's main
+// one (url_prefix "/es") is filed in that Polylang/WPML language and linked to
+// its same-topic article in the other language. Main-language posts are left
+// to the multilingual plugin's default, as before.
+// ---------------------------------------------------------------------------
+
+function grandranker_multilingual_plugin() {
+    if (function_exists('pll_set_post_language')) return 'polylang';
+    if (defined('ICL_SITEPRESS_VERSION')) return 'wpml';
+    return null;
+}
+
+/** Language codes the multilingual plugin serves, or null without one. */
+function grandranker_site_languages() {
+    switch (grandranker_multilingual_plugin()) {
+        case 'polylang':
+            $slugs = function_exists('pll_languages_list') ? pll_languages_list(['fields' => 'slug']) : [];
+            return array_values(array_map('strval', (array) $slugs));
+        case 'wpml':
+            $languages = apply_filters('wpml_active_languages', null, ['skip_missing' => 0]);
+            return is_array($languages) ? array_values(array_map('strval', array_keys($languages))) : [];
+    }
+    return null;
+}
+
+/** The plugin's code for a Grandranker language ("es", "pt-BR" → "pt-br" or "pt"), or null. */
+function grandranker_language_slug($code) {
+    $languages = grandranker_site_languages();
+    if (!is_array($languages) || !is_string($code) || $code === '') return null;
+
+    $code = strtolower($code);
+    $base = strtok($code, '-');
+    foreach ([$code, str_replace('-', '_', $code), $base] as $candidate) {
+        foreach ($languages as $language) {
+            if (strtolower($language) === $candidate) return $language;
+        }
+    }
+    return null;
+}
+
+/** An extra-language article: refuse it before insert when the site cannot file it in its language. */
+function grandranker_language_refusal($article) {
+    // The server's url_prefix decides: only an extra language gets one (a main article stored as
+    // "en" on an en-GB site gets none), and it always needs Polylang or WPML.
+    if (empty($article['url_prefix'])) return null;
+
+    if (grandranker_multilingual_plugin() === null) {
+        return 'Install Polylang or WPML to publish articles in other languages.';
+    }
+    if (grandranker_language_slug($article['language_code'] ?? '') === null) {
+        return 'Add the language "' . ($article['language_code'] ?? '') . '" in Polylang or WPML first.';
+    }
+    return null;
+}
+
+function grandranker_can_sync_alternates() {
+    return grandranker_multilingual_plugin() === 'polylang'
+        && function_exists('pll_get_post_language') && function_exists('pll_get_post_translations')
+        && function_exists('pll_save_post_translations');
+}
+
+/**
+ * Change only Polylang relationships for a complete set of known posts. Never edit the post,
+ * assign a language or detach an unrelated translation. A non-acknowledgement asks for review.
+ */
+function grandranker_sync_language_alternates(WP_REST_Request $request) {
+    $payload = $request->get_json_params();
+    $rows = $payload['data']['articles'] ?? null;
+    $refuse = new WP_REST_Response(['code' => 'language_review_required'], 409);
+    if (!grandranker_can_sync_alternates() || ($payload['event_type'] ?? '') !== 'language_alternates_changed'
+        || !is_string($payload['event_id'] ?? null) || !preg_match('/^[a-f0-9]{64}$/D', $payload['event_id'])
+        || !is_array($rows) || !$rows || count($rows) > 100) return $refuse;
+
+    $posts = $groups = $languages = [];
+    foreach ($rows as $row) {
+        $uuid = $row['id'] ?? null;
+        if (!is_string($uuid) || $uuid === '' || isset($posts[$uuid]) || !is_array($row['hreflang_alternatives'] ?? null)
+            || !array_key_exists('hreflang_group_id', $row)) return $refuse;
+        $matches = get_posts([
+            'meta_key' => '_grandranker_id', 'meta_value' => $uuid, 'post_type' => 'post',
+            'post_status' => 'publish', 'numberposts' => 2, 'fields' => 'ids', 'lang' => '',
+        ]);
+        if (count($matches) !== 1) return $refuse;
+        $post = (int) $matches[0];
+        $language = grandranker_language_slug($row['hreflang_code'] ?? '');
+        if (!$language || pll_get_post_language($post, 'slug') !== $language) return $refuse;
+        $group = $row['hreflang_group_id'];
+        if ($group === null) {
+            if ($row['hreflang_alternatives'] !== []) return $refuse;
+            $group = 'single:' . $uuid;
+        } elseif (!is_string($group) || !$group || !$row['hreflang_alternatives']) {
+            return $refuse;
+        }
+        if (isset($groups[$group][$language])) return $refuse;
+        $groups[$group][$language] = $post;
+        $posts[$uuid] = $post;
+        $languages[$uuid] = $language;
+    }
+
+    // Reject partial groups before making any change. An external translation belongs to the site owner.
+    foreach ($rows as $row) {
+        $uuid = $row['id'];
+        $post = $posts[$uuid];
+        $current = (array) pll_get_post_translations($post);
+        if (array_diff($current, $posts)) return $refuse;
+        $expected = [$languages[$uuid] => $post];
+        foreach ($row['hreflang_alternatives'] as $peer) {
+            $id = $peer['id'] ?? null;
+            if (!is_string($id) || !isset($posts[$id]) || isset($expected[$languages[$id]])) return $refuse;
+            $expected[$languages[$id]] = $posts[$id];
+        }
+        if ($expected != $groups[$row['hreflang_group_id'] ?? 'single:' . $uuid]) return $refuse;
+    }
+
+    foreach ($groups as $translations) {
+        pll_save_post_translations($translations);
+    }
+    foreach ($groups as $translations) {
+        foreach ($translations as $post) {
+            $actual = (array) pll_get_post_translations($post);
+            if ($actual != $translations && !(count($translations) === 1 && !$actual)) return $refuse;
+            // Do not let old fallback markup reappear if the translation plugin is later disabled.
+            delete_post_meta($post, '_grandranker_hreflang');
+        }
+    }
+
+    return new WP_REST_Response(['success' => true, 'event_id' => $payload['event_id']], 200);
+}
+
+/** File the post in its language and link it to its same-topic articles in the other languages. */
+function grandranker_apply_language($post_id, $article) {
+    $plugin = grandranker_multilingual_plugin();
+    $alternates = is_array($article['hreflang_alternatives'] ?? null) ? $article['hreflang_alternatives'] : [];
+    if ($plugin === null || (empty($article['url_prefix']) && $alternates === [])) return;
+
+    $slug = grandranker_language_slug($article['language_code'] ?? '');
+    if ($slug === null) return;
+
+    $partners = [];
+    foreach ($alternates as $alternate) {
+        $partner_slug = grandranker_language_slug($alternate['language_code'] ?? '');
+        if (empty($alternate['id']) || $partner_slug === null || $partner_slug === $slug) continue;
+        $found = get_posts([
+            'meta_key'    => '_grandranker_id',
+            'meta_value'  => $alternate['id'],
+            'post_type'   => 'post',
+            'post_status' => 'any',
+            'numberposts' => 1,
+            'fields'      => 'ids',
+        ]);
+        if (!empty($found)) $partners[$partner_slug] = (int) $found[0];
+    }
+
+    if ($plugin === 'polylang') {
+        pll_set_post_language($post_id, $slug);
+        if ($partners !== [] && function_exists('pll_save_post_translations')) {
+            $translations = function_exists('pll_get_post_translations') ? (array) pll_get_post_translations(reset($partners)) : [];
+            pll_save_post_translations(array_merge($translations, $partners, [$slug => (int) $post_id]));
+        }
+        return;
+    }
+
+    // WPML: join the partner's translation group (trid), or start a new one.
+    $trid = null;
+    $source = null;
+    foreach ($partners as $partner_slug => $partner_id) {
+        $trid = apply_filters('wpml_element_trid', null, $partner_id, 'post_post');
+        if ($trid) { $source = $partner_slug; break; }
+    }
+    do_action('wpml_set_element_language_details', [
+        'element_id'           => (int) $post_id,
+        'element_type'         => 'post_post',
+        'trid'                 => $trid ?: false,
+        'language_code'        => $slug,
+        'source_language_code' => $source,
+    ]);
 }
 
 function grandranker_verify_signature(WP_REST_Request $request) {
@@ -413,36 +611,20 @@ function grandranker_own_seo_key(string $field): string {
  * reaches the head, so we keep printing ours there.
  */
 function grandranker_seopress_prints_head(): bool {
-    if (!is_plugin_active('wp-seopress/seopress.php')) return false;
+    if (!defined('SEOPRESS_VERSION') && !is_plugin_active('wp-seopress/seopress.php')) return false;
 
     $toggle = get_option('seopress_toggle');
 
     return is_array($toggle) && (string) ($toggle['toggle-titles'] ?? '') === '1';
 }
 
-/**
- * KY-1258: SEOPress prints Open Graph tags only with its "Social Networks"
- * module on and, inside it, "Enable Open Graph Data" ticked (SEOPress 10.4:
- * inc/functions/options.php, SocialOption::getSocialFacebookOGEnable()).
- */
 function grandranker_seopress_prints_og(): bool {
+    if (!defined('SEOPRESS_VERSION') && !is_plugin_active('wp-seopress/seopress.php')) return false;
     $toggle = get_option('seopress_toggle');
     $social = get_option('seopress_social_option_name');
 
     return is_array($toggle) && (string) ($toggle['toggle-social'] ?? '') === '1'
         && is_array($social) && (string) ($social['seopress_social_facebook_og'] ?? '') === '1';
-}
-
-/**
- * The SEO plugin that prints the page head. KY-1258: until the one-time copy
- * into SEOPress has finished, an SEOPress site keeps 1.8.5's head (ours is
- * printed too), so no page shows SEOPress's template instead of our
- * description while the copy is half-way.
- */
-function grandranker_head_seo_plugin() {
-    $seo = grandranker_active_seo_plugin();
-
-    return $seo === 'seopress' && !get_option('grandranker_seopress_adopted') ? null : $seo;
 }
 
 // KY-1258: up to 1.8.5 the plugin did not know SEOPress, so on an SEOPress site
@@ -455,10 +637,10 @@ function grandranker_head_seo_plugin() {
 // SEO titles reach SEOPress on the article's next update, as with the other
 // SEO plugins.
 // Never on a visitor's page request: it runs on our one-minute WP-Cron event
-// and on wp-admin page loads, in batches under a short lock. A cursor saved
+// and on publish and wp-admin page loads, in batches under a short lock. A cursor saved
 // after every post lets a batch that dies half-way continue on the next run.
 // It is marked done, and every page purged from the page caches once, only
-// when no post is left; the head switches to SEOPress at that moment.
+// when no post is left; only the document title waits for that point.
 const GRANDRANKER_SEOPRESS_ADOPT_BATCH = 100;
 add_action('grandranker_poll_deliveries', 'grandranker_adopt_seopress_values', 5);
 add_action('admin_init', function () {
@@ -487,7 +669,9 @@ function grandranker_adopt_seopress_values(): void {
             $key = grandranker_seo_key($field);
             $copy = $value !== '' && (string) get_post_meta($id, $key, true) === ''
                 && ($field === 'meta_description' || (string) get_post_meta($id, '_grandranker_sf_applied_meta_title', true) !== '');
-            if ($copy) update_post_meta($id, $key, wp_slash($value));
+            if ($copy && update_post_meta($id, $key, wp_slash($value))) {
+                update_post_meta($id, '_grandranker_last_' . $key, wp_slash($value));
+            }
         }
         update_option('grandranker_seopress_adopt_cursor', $id, false);
     }
@@ -509,9 +693,7 @@ function grandranker_seo_raw(string $field, int $id): string {
     switch ($field) {
         case 'meta_title':
         case 'meta_description':
-            $key = grandranker_seo_key($field) ?? grandranker_own_seo_key($field);
-
-            return (string) get_post_meta($id, $key, true);
+            return grandranker_provider_value($id, $field, grandranker_aioseo_post($id));
         case 'image_alt':
             return (string) get_post_meta($id, '_wp_attachment_image_alt', true);
         case 'json_ld':
@@ -586,7 +768,10 @@ function grandranker_seo_read(WP_REST_Request $request) {
             continue;
         }
 
-        $title = grandranker_seo_raw('meta_title', $id);
+        $model = grandranker_aioseo_post($id);
+        $title = grandranker_provider_value($id, 'meta_title', $model);
+        $description = grandranker_provider_value($id, 'meta_description', $model);
+        $effective = $description !== '' ? $description : (string) get_post_meta($id, '_grandranker_meta_description', true);
         $pages[] = [
             'url' => $url,
             'found' => true,
@@ -594,13 +779,13 @@ function grandranker_seo_read(WP_REST_Request $request) {
             'seo_plugin' => grandranker_active_seo_plugin() ?? 'none',
             'fields' => [
                 'meta_title' => ['raw' => $title, 'effective' => $title !== '' ? $title : (string) get_the_title($id)],
-                'meta_description' => ['raw' => grandranker_seo_raw('meta_description', $id), 'effective' => grandranker_seo_raw('meta_description', $id)],
+                'meta_description' => ['raw' => $description, 'effective' => $effective],
                 'json_ld' => ['raw' => grandranker_seo_raw('json_ld', $id)],
                 'robots_noindex' => grandranker_is_noindex($id),
             ],
             'images_missing_alt' => grandranker_images_missing_alt($id),
             'schema_types' => grandranker_schema_types($id),
-            'head_sources' => grandranker_head_sources($id),
+            'head_sources' => grandranker_head_sources($id, $description),
         ];
     }
 
@@ -616,7 +801,7 @@ function grandranker_seo_read(WP_REST_Request $request) {
  * "theme" = neither an SEO plugin nor we print it; a second description tag
  * next to ours then comes from the theme or another plugin.
  */
-function grandranker_head_sources(int $id): array {
+function grandranker_head_sources(int $id, string $description): array {
     $seo = grandranker_active_seo_plugin();
     $own = fn (string $field) => (string) get_post_meta($id, grandranker_own_seo_key($field), true) !== '';
 
@@ -629,8 +814,9 @@ function grandranker_head_sources(int $id): array {
         $title = $seo ?? ($own('meta_title') ? 'grandranker' : 'wordpress');
     }
 
+    $fallback = (!$seo || $description === '') && $own('meta_description');
     return [
-        'meta_description' => $seo ?? ($own('meta_description') ? 'grandranker' : 'theme'),
+        'meta_description' => $fallback ? 'grandranker' : ($seo ?? 'theme'),
         'meta_title' => $title,
     ];
 }
@@ -673,7 +859,11 @@ function grandranker_seo_apply_one(array $change): array {
     // applied, not drift, so the app can still undo it and close the issue.
     // Only for a write this plugin made: the same value typed by hand is the
     // customer's own change, so it stays drift and undo never touches it.
-    $live = grandranker_seo_raw($field, $id);
+    $is_meta = in_array($field, ['meta_title', 'meta_description'], true);
+    $model = $is_meta ? grandranker_aioseo_post($id) : null;
+    // Never approve a fix or undo against an unverified compatibility copy.
+    if ($model === false) return $reply('unsupported_field');
+    $live = $is_meta ? grandranker_provider_value($id, $field, $model) : grandranker_seo_raw($field, $id);
     if ($live === $new && grandranker_seo_applied_marker($field, $id) === grandranker_seo_change_hash($change_id, $new)) {
         // The first call may have timed out before its cache refresh finished.
         grandranker_refresh_yoast_indexable($field, $id, $new);
@@ -700,7 +890,7 @@ function grandranker_seo_apply_one(array $change): array {
         return $reply('drift', ['live' => $live]);
     }
 
-    grandranker_seo_write($field, $id, $new);
+    if (!grandranker_seo_write($field, $id, $new, $model)) return $reply('unsupported_field');
     grandranker_seo_mark_applied($field, $id, grandranker_seo_change_hash($change_id, $new));
     if ($field !== 'llms_txt') {
         grandranker_refresh_page_caches($field === 'image_alt' ? 0 : $id);
@@ -743,10 +933,12 @@ function grandranker_noindex_change_allowed(int $id, string $new): bool {
     return $new === '1' && ($marker === $seo || ($marker === '1' && $seo === 'yoast'));
 }
 
-function grandranker_seo_write(string $field, int $id, string $value): void {
+function grandranker_seo_write(string $field, int $id, string $value, $model = null): bool {
     switch ($field) {
         case 'meta_title':
         case 'meta_description':
+            $model = $model ?? grandranker_aioseo_post($id);
+            if ($model === false || ($model && !grandranker_save_aioseo($model, [$field => $value]))) return false;
             $keys = array_filter([grandranker_own_seo_key($field), grandranker_seo_key($field)]);
             foreach ($keys as $key) {
                 if ($value === '') {
@@ -782,6 +974,7 @@ function grandranker_seo_write(string $field, int $id, string $value): void {
     }
 
     grandranker_refresh_yoast_indexable($field, $id, $value);
+    return true;
 }
 
 function grandranker_write_noindex(int $id, bool $noindex): void {
@@ -902,12 +1095,42 @@ function grandranker_kept_post_date($post_id): array {
     ];
 }
 
+// A plugin without this route must never receive a private send as a normal publish.
+function grandranker_receive_intent(WP_REST_Request $request) {
+    $payload = $request->get_json_params();
+    if (empty($payload['data']['articles'][0]['wordpress_send'])) {
+        return new WP_Error('grandranker_missing_intent', 'Missing WordPress post status.', ['status' => 422]);
+    }
+    return grandranker_receive_article($request);
+}
+
+function grandranker_insert_article($post_data, $article) {
+    if (empty($post_data['ID']) && array_key_exists('wordpress_send', $article)) {
+        // WordPress converts future to publish inside the next minute. A late
+        // collection must leave a draft, even if media preparation took time.
+        $post_data['post_status'] = 'draft';
+        $when = $article['wordpress_send'];
+        if (is_string($when) && preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00Z$/D', $when)
+            && strtotime($when) > time() + 60) {
+            $post_data['post_status'] = 'future';
+            $post_data['post_date_gmt'] = gmdate('Y-m-d H:i:s', strtotime($when));
+            $post_data['post_date'] = get_date_from_gmt($post_data['post_date_gmt']);
+        }
+    }
+    return wp_insert_post(wp_slash($post_data), true);
+}
+
 function grandranker_receive_article(WP_REST_Request $request) {
     $payload = $request->get_json_params();
     $article = $payload['data']['articles'][0] ?? null;
 
     if (!$article || empty($article['title'])) {
         return new WP_Error('grandranker_bad_payload', 'No article in payload.', ['status' => 400]);
+    }
+
+    $language_refusal = grandranker_language_refusal($article);
+    if ($language_refusal) {
+        return new WP_Error('grandranker_language_missing', $language_refusal, ['status' => 422]);
     }
 
     grandranker_store_indexnow_key($payload);
@@ -957,11 +1180,14 @@ function grandranker_receive_article(WP_REST_Request $request) {
 
     // wp_insert_post() expects slashed data and strips one level of slashes,
     // which corrupts backslashes in the JSON-LD schema meta (\" and \uXXXX).
-    $post_id = wp_insert_post(wp_slash($post_data), true);
+    $post_id = grandranker_insert_article($post_data, $article);
 
     if (is_wp_error($post_id)) {
         return new WP_Error('grandranker_insert_failed', $post_id->get_error_message(), ['status' => 500]);
     }
+
+    grandranker_publish_seo($post_id, $post_data['meta_input']);
+    grandranker_apply_language($post_id, $article);
 
     if (!empty($article['tags']) && is_array($article['tags'])) {
         wp_set_post_tags($post_id, $article['tags']);
@@ -974,6 +1200,7 @@ function grandranker_receive_article(WP_REST_Request $request) {
         'post_id'        => $post_id,
         'url'            => get_permalink($post_id),
         'post_status'    => get_post_status($post_id),
+        'scheduled_at' => grandranker_scheduled_at($post_id),
         'updated'        => (bool) $existing_id,
         'featured_image' => $media['featured_image'],
         'content_images' => $media['content_images'],
@@ -982,23 +1209,22 @@ function grandranker_receive_article(WP_REST_Request $request) {
 
 function grandranker_clean_content_html($html) {
     $html = preg_replace('/<script\s+type=["\']application\/ld\+json["\']>.*?<\/script>\s*/s', '', $html);
+    // hreflang in the body is ignored by search engines. 1.9.0 keeps the tags
+    // Grandranker sends in hreflang_tags and prints them in the head instead,
+    // unless Polylang or WPML prints its own (see grandranker_hreflang_links()).
     $html = preg_replace('/<link\s+rel=["\']alternate["\']\s+hreflang=["\'][^"\']*["\']\s+href=["\'][^"\']*["\']\s*\/?>\s*/i', '', $html);
     return ltrim($html);
 }
 
-/**
- * An update never takes a live post down: with "Post status" on Draft or
- * Pending Review, re-sending an article the customer had already published in
- * WordPress turned it back into a draft and it vanished from the blog
- * (task 1111). A published or scheduled post keeps its status; new posts and
- * drafts follow the setting.
- */
+// The setting applies only when creating a post. Editors own its visibility thereafter.
 function grandranker_post_status_for($existing_id): string {
-    if ($existing_id && in_array(get_post_status($existing_id), ['publish', 'future'], true)) {
-        return get_post_status($existing_id);
-    }
+    return ($existing_id ? get_post_status($existing_id) : false) ?: grandranker_get_post_status();
+}
 
-    return grandranker_get_post_status();
+function grandranker_scheduled_at($post_id) {
+    if (get_post_status($post_id) !== 'future') return null;
+    $date = get_post_field('post_date_gmt', $post_id);
+    return $date && $date !== '0000-00-00 00:00:00' ? str_replace(' ', 'T', $date) . 'Z' : null;
 }
 
 function grandranker_get_post_status() {
@@ -1008,22 +1234,83 @@ function grandranker_get_post_status() {
 }
 
 function grandranker_detect_seo_plugin() {
-    $setting = get_option(GRANDRANKER_OPT_SEO_PLUGIN, 'auto');
+    return grandranker_active_seo_plugin() ?? 'none';
+}
 
-    if ($setting !== 'auto') {
-        return $setting;
+// AIOSEO 4 reads aioseo_posts. Null means post meta is authoritative,
+// false means the model failed and only a compatibility copy is available.
+function grandranker_aioseo_post(int $id) {
+    if (grandranker_active_seo_plugin() !== 'aioseo') return null;
+
+    try {
+        if (!is_callable([\AIOSEO\Plugin\Common\Models\Post::class, 'getPost'])) {
+            if (function_exists('aioseo')) throw new RuntimeException('Missing AIOSEO post API');
+            return null;
+        }
+        $post = \AIOSEO\Plugin\Common\Models\Post::getPost($id);
+        if (!is_object($post)) throw new RuntimeException('Missing post model');
+        if (empty($post->post_id)) $post->post_id = $id;
+        if ((int) $post->post_id !== $id) throw new RuntimeException('Unexpected post ID');
+        // Resolve magic properties inside the guard as well.
+        return ['post' => $post, 'meta_title' => (string) ($post->title ?? ''), 'meta_description' => (string) ($post->description ?? '')];
+    } catch (Throwable $e) {
+        error_log('GrandRanker: AIOSEO read failed for post ' . $id . ': ' . $e->getMessage());
+        return false;
+    }
+}
+
+function grandranker_provider_value(int $id, string $field, $model): string {
+    if ($model) return $model[$field];
+
+    return (string) get_post_meta($id, grandranker_seo_key($field) ?? grandranker_own_seo_key($field), true);
+}
+
+function grandranker_save_aioseo(array $model, array $values): bool {
+    try {
+        $post = $model['post'];
+        foreach ($values as $field => $value) {
+            $column = $field === 'meta_title' ? 'title' : 'description';
+            $post->$column = $value;
+        }
+        if ($post->save() === false) throw new RuntimeException('Save failed');
+        return true;
+    } catch (Throwable $e) {
+        error_log('GrandRanker: AIOSEO write failed: ' . $e->getMessage());
+        return false;
+    }
+}
+
+// Both delivery paths wait for a real post ID before touching editor fields.
+// The fallback changes on every send, so track ownership separately per provider.
+function grandranker_publish_seo(int $id, array $meta): void {
+    $model = grandranker_aioseo_post($id);
+    $values = [];
+    foreach (['meta_title', 'meta_description'] as $field) {
+        $key = grandranker_seo_key($field);
+        $own = grandranker_own_seo_key($field);
+        if (!$key || !isset($meta[$own])) continue;
+
+        $live = grandranker_provider_value($id, $field, $model);
+        if ($live !== '' && $live !== (string) get_post_meta($id, '_grandranker_last_' . $key, true)) continue;
+        $values[$field] = (string) $meta[$own];
     }
 
-    if (!function_exists('is_plugin_active')) {
-        include_once ABSPATH . 'wp-admin/includes/plugin.php';
+    // Save both fields together so a partial update cannot discard the other.
+    $saved = $model !== false && (!$model || !$values || grandranker_save_aioseo($model, $values));
+    foreach ($values as $field => $value) {
+        $key = grandranker_seo_key($field);
+        if ($value === '') {
+            delete_post_meta($id, $key);
+        } else {
+            update_post_meta($id, $key, wp_slash($value));
+        }
+        if ($saved && ($model || get_post_meta($id, $key, true) === $value)) {
+            update_post_meta($id, '_grandranker_last_' . $key, wp_slash($value));
+        }
+        if (grandranker_active_seo_plugin() === 'yoast') grandranker_refresh_yoast_indexable($field, $id, $value);
     }
 
-    if (is_plugin_active('wordpress-seo/wp-seo.php')) return 'yoast';
-    if (is_plugin_active('seo-by-rank-math/rank-math.php')) return 'rankmath';
-    if (is_plugin_active('all-in-one-seo-pack/all_in_one_seo_pack.php')) return 'aioseo';
-    if (grandranker_seopress_prints_head()) return 'seopress';
-
-    return 'yoast';
+    grandranker_adopt_seopress_values();
 }
 
 function grandranker_build_meta_input($article) {
@@ -1033,48 +1320,10 @@ function grandranker_build_meta_input($article) {
 
     $seo = grandranker_detect_seo_plugin();
 
-    $meta_title = $article['meta_title'] ?? '';
-    // Kept on our own key too: with no SEO plugin active nothing reads the
-    // Yoast/Rank Math/AIOSEO/SEOPress keys, so the <title> filter below uses this one.
-    if ($meta_title) {
-        $meta['_grandranker_meta_title'] = $meta_title;
-    }
-    if ($meta_title && $seo !== 'none') {
-        switch ($seo) {
-            case 'rankmath':
-                $meta['rank_math_title'] = $meta_title;
-                break;
-            case 'aioseo':
-                $meta['_aioseo_title'] = $meta_title;
-                break;
-            case 'seopress':
-                $meta['_seopress_titles_title'] = $meta_title;
-                break;
-            default:
-                $meta['_yoast_wpseo_title'] = $meta_title;
-                break;
-        }
-    }
-
-    $description = $article['meta_description'] ?? '';
-    // Own key for the same reason as the SEO title: the wp_head tags below read it.
-    if ($description) {
-        $meta['_grandranker_meta_description'] = $description;
-    }
-    if ($description && $seo !== 'none') {
-        switch ($seo) {
-            case 'rankmath':
-                $meta['rank_math_description'] = $description;
-                break;
-            case 'aioseo':
-                $meta['_aioseo_description'] = $description;
-                break;
-            case 'seopress':
-                $meta['_seopress_titles_desc'] = $description;
-                break;
-            default:
-                $meta['_yoast_wpseo_metadesc'] = $description;
-                break;
+    // Keep the fallback for deactivation. Publish to the same fields as site fixes.
+    foreach (['meta_title', 'meta_description'] as $field) {
+        if (array_key_exists($field, $article)) {
+            $meta[grandranker_own_seo_key($field)] = (string) $article[$field];
         }
     }
 
@@ -1102,8 +1351,38 @@ function grandranker_build_meta_input($article) {
         ? wp_json_encode($article['json_ld_schema'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
         : '';
 
+    // 1.9.0: same-topic articles in other languages, printed in the head (below).
+    // Empty when there is none, so a send without partners clears an old list.
+    $meta['_grandranker_hreflang'] = is_string($article['hreflang_tags'] ?? null) ? $article['hreflang_tags'] : '';
+
     return $meta;
 }
+
+/**
+ * 1.9.0: the hreflang links Grandranker sent, rebuilt from their values so
+ * only <link rel="alternate" hreflang> tags reach the head. Polylang and WPML
+ * print their own, so this stays quiet while either is active.
+ */
+function grandranker_hreflang_links($stored) {
+    if (!is_string($stored) || $stored === '') return '';
+
+    preg_match_all('/<link\s+rel=["\']alternate["\']\s+hreflang=["\']([A-Za-z0-9-]+)["\']\s+href=["\']([^"\']+)["\']\s*\/?>/i', $stored, $matches, PREG_SET_ORDER);
+    $links = '';
+    foreach ($matches as $match) {
+        $href = esc_url(html_entity_decode($match[2], ENT_QUOTES));
+        if ($href === '') continue;
+        $links .= '<link rel="alternate" hreflang="' . esc_attr($match[1]) . '" href="' . $href . '" />' . "\n";
+    }
+    return $links;
+}
+
+function grandranker_print_hreflang() {
+    if (!is_singular('post') || grandranker_multilingual_plugin() !== null) return;
+
+    // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Each value is escaped in grandranker_hreflang_links().
+    echo grandranker_hreflang_links(get_post_meta(get_the_ID(), '_grandranker_hreflang', true));
+}
+add_action('wp_head', 'grandranker_print_hreflang', 1);
 
 // 1.8.0: any singular page, not only posts. Only pages that hold our key print
 // anything, and site fixes store it only after the customer approved it.
@@ -1128,33 +1407,48 @@ add_action('wp_head', function () {
     echo '<script type="application/ld+json">' . "\n" . $safe_schema . "\n" . '</script>' . "\n";
 }, 1);
 
-// Task 866: with no SEO plugin nothing prints a meta description or Open Graph
-// tags, so a description fixed in GrandRanker never reached the page and the
-// Site Audit flagged it again after every republish.
+// An empty editor field can still produce a template description. Only while
+// falling back, check the head for that tag before adding another one.
+add_action('wp_head', function () {
+    $id = grandranker_head_post_id();
+    if (!$id) return;
+    $description = (string) get_post_meta($id, '_grandranker_meta_description', true);
+    if ($description === '') return;
+
+    $tag = '<meta name="description" content="' . esc_attr($description) . '" />' . "\n";
+    if (!grandranker_active_seo_plugin()) {
+        echo $tag;
+        return;
+    }
+    if (grandranker_seo_raw('meta_description', $id) !== '') return;
+
+    if (ob_start()) $GLOBALS['grandranker_description_buffer'] = [ob_get_level(), $tag];
+}, PHP_INT_MIN);
+
+add_action('wp_head', function () {
+    if (!isset($GLOBALS['grandranker_description_buffer'])) return;
+    [$level, $tag] = $GLOBALS['grandranker_description_buffer'];
+    unset($GLOBALS['grandranker_description_buffer']);
+    if (ob_get_level() !== $level) return;
+    $head = ob_get_clean();
+    // Keep template output in place and preserve unrelated head tags.
+    $html = preg_replace_callback('~<meta\b[^>]*?\sname\s*=\s*["\']description["\'][^>]*>~i', function () use ($tag) {
+        return $tag;
+    }, $head, 1, $count);
+    echo $count ? $html : $head . $tag;
+}, PHP_INT_MAX);
+
+// SEOPress controls Open Graph independently of Titles & Metas.
 add_action('wp_head', function () {
     $post_id = grandranker_head_post_id();
-    $seo = grandranker_head_seo_plugin();
-    // KY-1258: SEOPress prints the description, but Open Graph tags only with
-    // its social module on; without them our Open Graph tags stay.
-    $og_only = $seo === 'seopress' && !grandranker_seopress_prints_og();
-    if (!$post_id || ($seo !== null && !$og_only)) return;
+    if (!$post_id) return;
+    $seo = grandranker_active_seo_plugin();
+
+    // Site fixes on pages and products never add Open Graph tags.
+    if (!is_singular('post') || ($seo && $seo !== 'seopress') || grandranker_seopress_prints_og()) return;
 
     $title = get_post_meta($post_id, '_grandranker_meta_title', true) ?: get_the_title($post_id);
     $description = get_post_meta($post_id, '_grandranker_meta_description', true);
-
-    // Pages, products and CPTs (site fixes, 1.8.0): only the description we
-    // wrote, never Open Graph tags the site did not ask for.
-    if (!is_singular('post')) {
-        if ($description !== '' && !$og_only) {
-            echo '<meta name="description" content="' . esc_attr($description) . '" />' . "\n";
-        }
-        return;
-    }
-
-    if ($description !== '' && !$og_only) {
-        echo '<meta name="description" content="' . esc_attr($description) . '" />' . "\n";
-    }
-
     $og = [
         'og:type' => 'article',
         'og:title' => $title,
@@ -1175,7 +1469,10 @@ add_action('wp_head', function () {
 // KY-1218: the WooCommerce shop archive uses the shop page's fixes.
 function grandranker_document_title($title) {
     $post_id = grandranker_head_post_id();
-    if (!$post_id || grandranker_head_seo_plugin() !== null) return $title;
+    if (!$post_id) return $title;
+    // Keep the existing document title until older site fixes have been copied.
+    $seo = grandranker_active_seo_plugin();
+    if ($seo !== null && ($seo !== 'seopress' || get_option('grandranker_seopress_adopted'))) return $title;
 
     $meta_title = get_post_meta($post_id, '_grandranker_meta_title', true);
 
@@ -1185,23 +1482,21 @@ function grandranker_document_title($title) {
 add_filter('pre_get_document_title', 'grandranker_document_title');
 
 function grandranker_active_seo_plugin() {
-    // An explicit choice in the plugin settings wins over detection, the same
-    // way grandranker_detect_seo_plugin() treats it.
     $setting = get_option(GRANDRANKER_OPT_SEO_PLUGIN, 'auto');
-    if ($setting !== 'auto') {
-        return $setting === 'none' ? null : $setting;
-    }
-
     if (!function_exists('is_plugin_active')) {
         include_once ABSPATH . 'wp-admin/includes/plugin.php';
     }
+    if ($setting === 'none') return null;
 
-    if (is_plugin_active('wordpress-seo/wp-seo.php')) return 'yoast';
-    if (is_plugin_active('seo-by-rank-math/rank-math.php')) return 'rankmath';
-    if (is_plugin_active('all-in-one-seo-pack/all_in_one_seo_pack.php')) return 'aioseo';
-    if (grandranker_seopress_prints_head()) return 'seopress';
+    // A stale selection must not suppress the fallback or mask another provider.
+    $active = [
+        'yoast' => defined('WPSEO_VERSION') || is_plugin_active('wordpress-seo/wp-seo.php'),
+        'rankmath' => defined('RANK_MATH_VERSION') || is_plugin_active('seo-by-rank-math/rank-math.php'),
+        'aioseo' => function_exists('aioseo') || is_plugin_active('all-in-one-seo-pack/all_in_one_seo_pack.php'),
+        'seopress' => grandranker_seopress_prints_head(),
+    ];
 
-    return null;
+    return !empty($active[$setting]) ? $setting : array_key_first(array_filter($active));
 }
 
 function grandranker_unpublish_article(WP_REST_Request $request) {
@@ -2435,6 +2730,50 @@ add_filter('heartbeat_received', function ($response) {
     return $response;
 }, 10, 1);
 
+// An editor can schedule a post after the delivery reply. Read its current
+// status at send time so rapid edits and retries cannot replay an old status.
+add_action('transition_post_status', 'grandranker_visibility_changed', 10, 3);
+function grandranker_visibility_changed($new, $old, $post) {
+    if (($new === $old && $new !== 'future') || in_array($old, ['new', 'auto-draft'], true) || $post->post_type !== 'post' || !get_post_meta($post->ID, '_grandranker_id', true)) return;
+    if (!in_array($new, ['future', 'private', 'draft', 'pending', 'publish', 'trash'], true)) return;
+
+    wp_schedule_single_event(time(), 'grandranker_report_visibility', [$post->ID, 0]);
+}
+
+// Capture the UUID before WordPress deletes post metadata.
+add_action('before_delete_post', 'grandranker_before_delete');
+function grandranker_before_delete($post_id) {
+    $id = get_post_meta($post_id, '_grandranker_id', true);
+    if ($id) wp_schedule_single_event(time() + 10, 'grandranker_report_visibility', [$post_id, 0, $id]);
+}
+
+add_action('grandranker_report_visibility', 'grandranker_report_visibility', 10, 3);
+function grandranker_report_visibility($post_id, $attempt, $deleted_id = null) {
+    $token = get_option(GRANDRANKER_OPT_TOKEN);
+    $status = get_post_status($post_id);
+    $article_id = $status ? get_post_meta($post_id, '_grandranker_id', true) : $deleted_id;
+    if (!$status && $deleted_id) $status = 'deleted';
+    if (!$token || !$article_id || !in_array($status, ['future', 'private', 'draft', 'pending', 'publish', 'trash', 'deleted'], true)) return;
+
+    $body = ['article_uuid' => $article_id, 'post_id' => $post_id, 'post_status' => $status];
+    if ($status === 'publish') $body['url'] = get_permalink($post_id);
+    if ($status === 'future') $body['scheduled_at'] = grandranker_scheduled_at($post_id);
+    $response = wp_remote_post(GRANDRANKER_API_BASE . '/api/v1/plugin/post-status', [
+        'timeout' => 10,
+        'headers' => [
+            'Authorization' => 'Bearer ' . $token,
+            'Content-Type' => 'application/json',
+            'Accept' => 'application/json',
+        ],
+        'body' => wp_json_encode($body),
+    ]);
+    $code = is_wp_error($response) ? 0 : wp_remote_retrieve_response_code($response);
+    if ($attempt < 16 && (!$code || $code >= 500 || in_array($code, [408, 429], true))) {
+        $delay = min(86400, 120 * (2 ** $attempt));
+        wp_schedule_single_event(time() + $delay, 'grandranker_report_visibility', [$post_id, $attempt + 1, $deleted_id]);
+    }
+}
+
 function grandranker_poll_deliveries() {
     $token = get_option(GRANDRANKER_OPT_TOKEN);
     if (empty($token)) return;
@@ -2445,6 +2784,7 @@ function grandranker_poll_deliveries() {
     $response = wp_remote_get(GRANDRANKER_API_BASE . '/api/v1/plugin/deliveries', [
         'timeout' => 15,
         'headers' => [
+            'X-Connector-Send-Zone' => wp_timezone_string(),
             'Authorization' => 'Bearer ' . $token,
             'Accept'        => 'application/json',
         ],
@@ -2489,6 +2829,11 @@ function grandranker_process_publish_delivery($delivery) {
     $article = $delivery['payload']['data']['articles'][0] ?? null;
     if (!$article || empty($article['title'])) {
         return ['error' => 'No article in payload'];
+    }
+
+    $language_refusal = grandranker_language_refusal($article);
+    if ($language_refusal) {
+        return ['error' => $language_refusal];
     }
 
     grandranker_store_indexnow_key($delivery['payload']);
@@ -2537,11 +2882,14 @@ function grandranker_process_publish_delivery($delivery) {
     }
 
     // wp_insert_post() expects slashed data — see grandranker_publish_article().
-    $post_id = wp_insert_post(wp_slash($post_data), true);
+    $post_id = grandranker_insert_article($post_data, $article);
 
     if (is_wp_error($post_id)) {
         return ['error' => $post_id->get_error_message()];
     }
+
+    grandranker_publish_seo($post_id, $post_data['meta_input']);
+    grandranker_apply_language($post_id, $article);
 
     if (!empty($article['tags']) && is_array($article['tags'])) {
         wp_set_post_tags($post_id, $article['tags']);
@@ -2557,6 +2905,7 @@ function grandranker_process_publish_delivery($delivery) {
         // Draft or Pending Review is not public, so its link answers 404 by
         // design: Grandranker must not report it as a broken publish (KY-1168).
         'post_status'          => get_post_status($post_id),
+        'scheduled_at' => grandranker_scheduled_at($post_id),
         'updated'              => (bool) $existing_id,
         'error'                => null,
         'featured_image'       => $media['featured_image'],
