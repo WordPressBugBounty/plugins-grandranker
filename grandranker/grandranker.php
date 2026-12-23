@@ -3,14 +3,14 @@
  * Plugin Name: Grandranker
  * Plugin URI:  https://grandranker.com
  * Description: Automatically publish and update SEO-optimized articles from Grandranker — the AI content platform that helps you rank higher on Google and AI search engines.
- * Version:     1.9.4
+ * Version:     1.9.6
  * Author:      Grandranker
  * License:     MIT
  */
 
 defined('ABSPATH') || exit;
 
-const GRANDRANKER_VERSION       = '1.9.4';
+const GRANDRANKER_VERSION       = '1.9.6';
 const GRANDRANKER_API_BASE      = 'https://app.grandranker.com';
 // Body images on these hosts are copied into the Media Library (task 934).
 const GRANDRANKER_IMAGE_HOSTS   = ['cdn.grandranker.com'];
@@ -568,6 +568,53 @@ function grandranker_resolve_page_url(string $url): int {
     return (int) url_to_postid($url);
 }
 
+/**
+ * KY-1264: the taxonomy of a category, tag or other term archive URL
+ * (/category/blog/), or null. Its title and description live on the term,
+ * not on a post, so /seo/read names it instead of calling it not a page.
+ */
+function grandranker_term_archive_taxonomy(string $url) {
+    $bare = fn ($u) => preg_replace('/^www\./i', '', strtolower((string) wp_parse_url($u, PHP_URL_HOST)));
+    if ($bare($url) !== $bare(home_url('/')) || !function_exists('get_term_by')) {
+        return null;
+    }
+
+    $home_path = trim((string) wp_parse_url(home_url('/'), PHP_URL_PATH), '/');
+    $path = trim((string) wp_parse_url($url, PHP_URL_PATH), '/');
+    if ($home_path !== '' && strpos($path . '/', $home_path . '/') === 0) {
+        $path = trim(substr($path, strlen($home_path)), '/');
+    }
+    $path = preg_replace('#/page/\d+$#', '', $path);
+    // WordPress puts the permalink front (/blog/ in /blog/%postname%/, or /index.php/) before the default
+    // category base and every tag or custom taxonomy base, so match the path with and without it.
+    $structure = (string) get_option('permalink_structure');
+    $front = trim(strpos($structure, '%') !== false ? substr($structure, 0, strpos($structure, '%')) : '', '/');
+    $paths = [$path];
+    if ($front !== '' && strpos($path . '/', $front . '/') === 0) {
+        $paths[] = trim(substr($path, strlen($front)), '/');
+    }
+
+    $bases = [
+        'category' => trim((string) get_option('category_base'), '/') ?: 'category',
+        'post_tag' => trim((string) get_option('tag_base'), '/') ?: 'tag',
+    ];
+    if (function_exists('get_taxonomies')) {
+        foreach (get_taxonomies(['public' => true], 'objects') as $name => $taxonomy) {
+            $slug = is_array($taxonomy->rewrite ?? null) ? trim((string) ($taxonomy->rewrite['slug'] ?? ''), '/') : '';
+            if ($slug !== '' && !isset($bases[$name])) $bases[$name] = $slug;
+        }
+    }
+
+    foreach ($paths as $candidate) {
+        foreach ($bases as $taxonomy => $base) {
+            if (strpos($candidate, $base . '/') !== 0) continue;
+            if (get_term_by('slug', basename($candidate), $taxonomy)) return $taxonomy;
+        }
+    }
+
+    return null;
+}
+
 /** The WooCommerce shop page id, or 0 without WooCommerce or a shop page. */
 function grandranker_shop_page_id(): int {
     $id = function_exists('wc_get_page_id') ? (int) wc_get_page_id('shop') : 0;
@@ -764,7 +811,10 @@ function grandranker_seo_read(WP_REST_Request $request) {
         $url = (string) $url;
         $id = grandranker_resolve_page_url($url);
         if (!grandranker_is_fixable_post($id)) {
-            $pages[] = ['url' => $url, 'found' => false, 'reason' => 'not_a_wordpress_page'];
+            $taxonomy = $id ? null : grandranker_term_archive_taxonomy($url);
+            $pages[] = $taxonomy
+                ? ['url' => $url, 'found' => false, 'reason' => 'unsupported_page_type', 'page_type' => 'term_archive', 'taxonomy' => $taxonomy]
+                : ['url' => $url, 'found' => false, 'reason' => 'not_a_wordpress_page'];
             continue;
         }
 
@@ -1120,6 +1170,29 @@ function grandranker_insert_article($post_data, $article) {
     return wp_insert_post(wp_slash($post_data), true);
 }
 
+// WP_Query excludes Trash from 'any'. Prefer an active match, then check
+// Trash explicitly before either the REST or pull path creates a new post.
+function grandranker_publish_target($article_id) {
+    if (!$article_id) return null;
+
+    $query = [
+        'meta_key'    => '_grandranker_id',
+        'meta_value'  => $article_id,
+        'post_type'   => 'post',
+        'numberposts' => 1,
+        'fields'      => 'ids',
+        'lang'        => '',
+    ];
+    $matches = get_posts($query + ['post_status' => 'any']);
+    if ($matches) return $matches[0];
+
+    if (get_posts($query + ['post_status' => 'trash'])) {
+        return new WP_Error('article_in_trash', 'This post is in the WordPress Trash. Restore it in WordPress before sending the article again.', ['status' => 409]);
+    }
+
+    return null;
+}
+
 function grandranker_receive_article(WP_REST_Request $request) {
     $payload = $request->get_json_params();
     $article = $payload['data']['articles'][0] ?? null;
@@ -1135,21 +1208,9 @@ function grandranker_receive_article(WP_REST_Request $request) {
 
     grandranker_store_indexnow_key($payload);
 
-    $grandranker_id = $article['id'] ?? null;
-    $existing_id = null;
-
-    if ($grandranker_id) {
-        $existing = get_posts([
-            'meta_key'    => '_grandranker_id',
-            'meta_value'  => $grandranker_id,
-            'post_type'   => 'post',
-            'post_status' => 'any',
-            'numberposts' => 1,
-            'fields'      => 'ids',
-        ]);
-        if (!empty($existing)) {
-            $existing_id = $existing[0];
-        }
+    $existing_id = grandranker_publish_target($article['id'] ?? null);
+    if (is_wp_error($existing_id)) {
+        return $existing_id;
     }
 
     $post_data = [
@@ -2838,21 +2899,9 @@ function grandranker_process_publish_delivery($delivery) {
 
     grandranker_store_indexnow_key($delivery['payload']);
 
-    $grandranker_id = $article['id'] ?? null;
-    $existing_id = null;
-
-    if ($grandranker_id) {
-        $existing = get_posts([
-            'meta_key'    => '_grandranker_id',
-            'meta_value'  => $grandranker_id,
-            'post_type'   => 'post',
-            'post_status' => 'any',
-            'numberposts' => 1,
-            'fields'      => 'ids',
-        ]);
-        if (!empty($existing)) {
-            $existing_id = $existing[0];
-        }
+    $existing_id = grandranker_publish_target($article['id'] ?? null);
+    if (is_wp_error($existing_id)) {
+        return ['code' => $existing_id->get_error_code(), 'error' => $existing_id->get_error_message()];
     }
 
     $post_data = [

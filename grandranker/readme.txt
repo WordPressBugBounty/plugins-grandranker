@@ -4,7 +4,7 @@ Tags: seo, ai, content, publishing, articles
 Requires at least: 5.6
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.9.4
+Stable tag: 1.9.6
 License: MIT
 License URI: https://opensource.org/licenses/MIT
 
@@ -66,6 +66,12 @@ The article is sent to your WordPress site via a signed REST API call. The plugi
 Yes. Grandranker can send a delete request to move the WordPress post to the trash.
 
 == Changelog ==
+
+= 1.9.6 =
+* Sending an article again now stops if its only matching post is in the Trash. If a separate active copy exists, the plugin updates that copy.
+
+= 1.9.5 =
+* Site fixes: category, tag and other archive pages are now named as archive pages, so Grandranker writes their title and description for you to paste instead of skipping them.
 
 = 1.9.4 =
 * Send individual articles as drafts or schedule them in the WordPress time zone.
